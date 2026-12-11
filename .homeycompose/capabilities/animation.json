@@ -1,0 +1,8 @@
+{
+  "type": "enum",
+  "title": { "en": "Animation" },
+  "getable": true,
+  "setable": true,
+  "uiComponent": "picker",
+  "values": []
+}

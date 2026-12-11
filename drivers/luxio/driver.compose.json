@@ -7,7 +7,8 @@
     "onoff",
     "dim",
     "light_hue",
-    "light_saturation"
+    "light_saturation",
+    "animation"
   ],
   "platforms": [
     "local"

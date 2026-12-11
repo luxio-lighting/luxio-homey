@@ -20,11 +20,12 @@ const { default: LuxioDriver } = await import('../.homeybuild/drivers/luxio/driv
 const root = protobuf.parse(schema).root;
 const Request = root.lookupType('luxio.Request');
 const Response = root.lookupType('luxio.Response');
-let server, sockets, device, state, requests, resultOverride, discovery;
+let server, sockets, device, state, requests, resultOverride, discovery, savedAnimations;
 
 beforeEach(async () => {
   requests = [];
   resultOverride = undefined;
+  savedAnimations = [];
   state = {
     deviceId: 'luxio-test', config: { stripType: 'WS2805', ledCount: 60 },
     on: true, brightness: 128, mode: 0,
@@ -40,9 +41,15 @@ beforeEach(async () => {
       if (message.operation === 1) { state.color = message.color; state.mode = 0; state.on = true; }
       if (message.operation === 2) state.brightness = message.brightness;
       if (message.operation === 15) state.on = message.on;
-      if ([10, 31].includes(message.operation)) { state.mode = 2; state.on = true; }
+      if ([10, 31].includes(message.operation)) {
+        state.mode = 2;
+        state.on = true;
+        state.activeScriptId = message.operation === 10 ? message.scriptId : '';
+        state.scriptName = message.operation === 10 ? savedAnimations.find(item => item.id === message.scriptId)?.name ?? '' : message.script.name;
+      }
       if ([17, 23].includes(message.operation)) { state.mode = 1; state.on = true; }
-      const result = resultOverride ? resultOverride(message) : { id: message.id, state };
+      const result = resultOverride ? resultOverride(message)
+        : message.operation === 5 ? { id: message.id, scripts: savedAnimations } : { id: message.id, state };
       if (result) socket.send(Response.encode(result).finish());
     });
   });
@@ -334,7 +341,8 @@ test('heartbeat detects a silent connection without polling state', async () => 
   const pong = once(device.socket, 'pong');
   heartbeat();
   await pong;
-  assert.equal(requests.length, 1);
+  assert.equal(requests.filter(request => request.operation === 0).length, 1);
+  assert.equal(requests.filter(request => request.operation === 5).length, 1);
   peer._autoPong = false;
   heartbeat();
   heartbeat();
@@ -424,4 +432,80 @@ test('animations clear color controls while preserving power and dim, then resto
       assert.equal(device.getCapabilityValue('light_mode'), 'temperature');
     }
   }
+});
+
+test('adds an animation picker to existing devices with preset and device-specific saved values', async () => {
+  const definition = JSON.parse(await readFile(new URL('../.homeycompose/capabilities/animation.json', import.meta.url)));
+  assert.equal(definition.type, 'enum');
+  assert.equal(definition.uiComponent, 'picker');
+  assert.ok(device.hasCapability('animation'));
+  savedAnimations = [{ id: 'sunset', name: 'Evening' }, { id: 'rainbow', name: 'Rainbow' }];
+  await device.onDiscoveryAvailable(discovery);
+  const values = device.getCapabilityOptions('animation').values;
+  assert.deepEqual(values.filter(item => item.id.startsWith('preset:')), presets
+    .filter(item => item.kind === 'animation')
+    .map(item => ({ id: `preset:${item.id}`, title: { en: item.name } })));
+  assert.deepEqual(values.filter(item => item.id.startsWith('saved:')), [
+    { id: 'saved:sunset', title: { en: 'Evening' } },
+    { id: 'saved:rainbow', title: { en: 'Rainbow' } },
+  ]);
+  assert.equal(device.getCapabilityValue('animation'), null);
+  const updates = device.optionUpdates;
+  await device.getSavedItems('animation');
+  await device.listeners.get('onoff')(false);
+  assert.equal(device.optionUpdates, updates);
+});
+
+test('animation picker starts presets and saved animations and tracks transitions', async () => {
+  savedAnimations = [{ id: 'rainbow', name: 'Rainbow' }];
+  await device.onDiscoveryAvailable(discovery);
+  await device.listeners.get('animation')('preset:rainbow');
+  assert.equal(requests.at(-1).operation, 31);
+  assert.equal(requests.at(-1).script.name, 'Rainbow');
+  assert.equal(device.getCapabilityValue('animation'), 'preset:rainbow');
+  await device.listeners.get('animation')('saved:rainbow');
+  assert.equal(requests.at(-1).operation, 10);
+  assert.equal(requests.at(-1).scriptId, 'rainbow');
+  assert.equal(device.getCapabilityValue('animation'), 'saved:rainbow');
+  await assert.rejects(device.listeners.get('animation')('saved:missing'), /Unknown/);
+  await device.setGradient(['ff0000', '00ff00', '0000ff']);
+  assert.equal(device.getCapabilityValue('animation'), null);
+  await device.listeners.get('animation')('preset:rainbow');
+  await device.multipleListener({ light_hue: 0.5, light_saturation: 1 });
+  assert.equal(device.getCapabilityValue('animation'), null);
+});
+
+test('pushed animations update the picker including unknown saved IDs and custom RAM animations', async () => {
+  await device.onDiscoveryAvailable(discovery);
+  for (const [activeScriptId, scriptName, expected] of [
+    ['new-id', 'New animation', 'saved:new-id'],
+    ['', 'Rainbow', 'preset:rainbow'],
+    ['', 'Custom studio preview', null],
+  ]) {
+    state.mode = 2;
+    state.activeScriptId = activeScriptId;
+    state.scriptName = scriptName;
+    const received = once(device.socket, 'message');
+    for (const socket of sockets.clients) socket.send(Response.encode({ id: 0, state }).finish());
+    await received;
+    await device.incomingQueue;
+    assert.equal(device.getCapabilityValue('animation'), expected);
+    assert.equal(device.getCapabilityValue('light_hue'), null);
+  }
+});
+
+test('refreshing saved animations updates renamed and removed choices without pagination', async () => {
+  savedAnimations = [{ id: 'a', name: 'Old name' }, { id: 'b', name: 'Removed' }];
+  await device.onDiscoveryAvailable(discovery);
+  savedAnimations = [{ id: 'a', name: 'New name' }, { id: 'c', name: 'Added' }];
+  const before = requests.length;
+  await device.getSavedItems('animation');
+  assert.equal(requests.length, before + 1);
+  assert.deepEqual(device.getCapabilityOptions('animation').values.filter(item => item.id.startsWith('saved:')), [
+    { id: 'saved:a', title: { en: 'New name' } },
+    { id: 'saved:c', title: { en: 'Added' } },
+  ]);
+  savedAnimations = [];
+  await device.getSavedItems('animation');
+  assert.ok(device.getCapabilityOptions('animation').values.every(item => item.id.startsWith('preset:')));
 });

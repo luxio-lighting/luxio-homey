@@ -22,6 +22,8 @@ interface State {
   mode: number;
   color: Color;
   gradient?: { colors: Color[] };
+  activeScriptId?: string;
+  scriptName?: string;
 }
 
 interface Response {
@@ -36,6 +38,8 @@ interface Response {
 export default class LuxioDevice extends Homey.Device {
   private address?: string;
   private state?: State;
+  private savedAnimations: { id: string; name: string }[] = [];
+  private animationValues: { id: string; title: { en: string } }[] = [];
   private requestId = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private socket?: WebSocket;
@@ -52,6 +56,13 @@ export default class LuxioDevice extends Homey.Device {
   private stopped = false;
 
   public override async onInit() {
+    if (!this.hasCapability('animation')) await this.addCapability('animation');
+    await this.updateAnimationCapability();
+    this.registerCapabilityListener('animation', async (value: string) => {
+      if (!this.animationValues.some(item => item.id === value)) throw new Error('Unknown Luxio animation');
+      if (value.startsWith('preset:')) await this.setPreset('animation', value.slice(7));
+      else if (value.startsWith('saved:')) await this.setSavedItem('animation', value.slice(6));
+    });
     this.registerCapabilityListener('onoff', async (on: boolean) => {
       await this.request({ operation: operations.SET_POWER, on });
     });
@@ -119,8 +130,10 @@ export default class LuxioDevice extends Homey.Device {
           socket.ping();
         }, 30000);
         // Firmware only broadcasts changes, so explicitly fetch state once per connection.
-        void this.request({ operation: operations.GET_STATE }).then(response => {
+        void this.request({ operation: operations.GET_STATE }).then(async response => {
           if (!response.state) throw new Error('Luxio did not return its state');
+          if (this.socket !== socket || this.stopped) throw new Error('Luxio connection changed');
+          await this.getSavedItems('animation').catch(error => this.error(error));
           if (this.socket !== socket || this.stopped) throw new Error('Luxio connection changed');
           this.reconnectDelay = 1000;
           resolve();
@@ -222,6 +235,7 @@ export default class LuxioDevice extends Homey.Device {
 
   private async updateState(state: State) {
     this.state = state;
+    await this.updateAnimationCapability();
     const white = ['WS2805', 'WS2814', 'SK6812'].includes(state.config.stripType);
     const cct = state.config.stripType === 'WS2805';
     for (const capability of ['light_mode', 'light_temperature']) {
@@ -270,6 +284,35 @@ export default class LuxioDevice extends Homey.Device {
       }
       await this.setCapabilityValue('light_saturation', max === 0 ? 0 : delta / max);
     }
+  }
+
+  private async updateAnimationCapability() {
+    const values = presets.filter(item => item.kind === 'animation')
+      .map(item => ({ id: `preset:${item.id}`, title: { en: item.name } }));
+    values.push(...this.savedAnimations.map(item => ({ id: `saved:${item.id}`, title: { en: item.name } })));
+    let active: string | null = null;
+    if (this.state?.mode === 2) {
+      if (this.state.activeScriptId) {
+        active = `saved:${this.state.activeScriptId}`;
+        // A saved animation started elsewhere can be newer than our library snapshot.
+        if (!values.some(item => item.id === active)) {
+          values.push({ id: active, title: { en: this.state.scriptName || 'Animation' } });
+        }
+      } else {
+        const preset = presets.find(item => item.kind === 'animation' && item.name === this.state?.scriptName);
+        if (preset) active = `preset:${preset.id}`;
+      }
+    }
+    // Newly added capabilities may not have an options entry in the SDK yet.
+    if (JSON.stringify(this.animationValues) !== JSON.stringify(values)) {
+      const current = this.getCapabilityValue('animation');
+      if (current !== null && !values.some(item => item.id === current)) {
+        await this.setCapabilityValue('animation', null);
+      }
+      await this.setCapabilityOptions('animation', { values });
+      this.animationValues = values;
+    }
+    await this.setCapabilityValue('animation', active);
   }
 
   private async setLight(values: Record<string, number | string>) {
@@ -323,6 +366,16 @@ export default class LuxioDevice extends Homey.Device {
     const operation = kind === 'color' ? operations.LIST_COLORS : kind === 'gradient' ? operations.LIST_GRADIENTS : operations.LIST_SCRIPTS;
     const response = await this.request({ operation });
     const items = kind === 'color' ? response.colors : kind === 'gradient' ? response.gradients : response.scripts;
+    if (kind === 'animation') {
+      // Keep option changes in the same queue as pushed state, without blocking replies.
+      const update = this.incomingQueue.then(async () => {
+        if (this.stopped) return;
+        this.savedAnimations = items.map(({ id, name }) => ({ id, name }));
+        await this.updateAnimationCapability();
+      });
+      this.incomingQueue = update.catch(error => this.error(error));
+      await update;
+    }
     return items.map(({ id, name }) => ({ id, name }));
   }
 
